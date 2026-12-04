@@ -95,21 +95,41 @@ function updateCloudControls() {
   $('#cloud-sync-label').textContent = connected ? 'Sync now' : 'Sync';
   $('#cloud-switch').hidden = !connected;
 }
+function isCollectionActive() {
+  return document.visibilityState === 'visible' && document.hasFocus();
+}
 async function cloudRequest(action, records = undefined, password = state.password) {
+  if (!isCollectionActive()) throw new Error('Return to the app to sync your collection');
   const response = await fetch(CLOUD_API, { method: 'POST', mode: 'cors', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, password, ...(records ? { records } : {}) }) });
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || 'Cloud unavailable');
   return data;
 }
-function scheduleSync(delay = 600) {
-  if (!state.password || !state.vaultId) return;
+function clearScheduledSync() {
   clearTimeout(state.syncTimer);
-  state.syncTimer = setTimeout(syncCollection, delay);
-  cloudStatus(navigator.onLine ? 'Saving to cloud…' : 'Saved on this device. Waiting for internet…');
+  state.syncTimer = null;
+}
+function scheduleSync() {
+  if (!state.password || !state.vaultId) return;
+  clearScheduledSync();
+  if (!isCollectionActive() || !navigator.onLine) {
+    cloudStatus('Saved here · sync when you return online');
+    return;
+  }
+  state.syncTimer = setTimeout(() => {
+    state.syncTimer = null;
+    syncCollection();
+  }, 5_000);
+  cloudStatus('Saving to cloud…');
 }
 async function syncCollection() {
   if (!state.password || !state.vaultId) return;
   if (state.syncPromise) return state.syncPromise;
+  clearScheduledSync();
+  if (!isCollectionActive()) {
+    cloudStatus('Saved here · sync when you return');
+    return;
+  }
   const password = state.password;
   const vaultId = state.vaultId;
   const revision = state.localRevision;
@@ -120,15 +140,11 @@ async function syncCollection() {
       if (data.id !== vaultId) throw new Error('Collection mismatch');
       const merged = mergeRecords(data.records, state.records);
       if (!recordsEqual(merged, state.records)) useRecords(merged);
-      cloudStatus(connectedStatus());
-      if (state.localRevision !== revision) scheduleSync(0);
+      if (state.localRevision === revision) cloudStatus(connectedStatus());
+      else if (state.syncTimer === null) scheduleSync();
     } catch {
       if (state.password !== password || state.vaultId !== vaultId) return;
-      cloudStatus('Saved here · cloud sync will retry');
-      if (navigator.onLine) {
-        clearTimeout(state.syncTimer);
-        state.syncTimer = setTimeout(syncCollection, 15_000);
-      }
+      cloudStatus('Saved here · press Sync now to retry');
     }
   })();
   state.syncPromise = task;
@@ -136,7 +152,7 @@ async function syncCollection() {
 }
 async function connectCollection(password) {
   state.connecting = true;
-  clearTimeout(state.syncTimer);
+  clearScheduledSync();
   try {
     if (state.loadPromise) await state.loadPromise;
     if (state.password && state.vaultId) await syncCollection();
@@ -148,6 +164,7 @@ async function connectCollection(password) {
       const copied = Object.fromEntries([...state.owned].filter((key) => valid.has(key)).map((key) => [key, { owned: true, at: Date.now(), device: state.deviceId }]));
       local = mergeRecords(local, copied);
     }
+    clearScheduledSync();
     state.password = password;
     state.vaultId = data.id;
     state.passwordSaved = saveJSON(PASSWORD_KEY, password);
@@ -165,7 +182,9 @@ async function connectCollection(password) {
   } finally { state.connecting = false; }
 }
 async function refreshCollection({ showProgress = false } = {}) {
-  if (!state.password || !state.vaultId || state.connecting) return;
+  if (!state.password || !state.vaultId || state.connecting || !isCollectionActive()) return;
+  if (state.syncPromise) return state.syncPromise;
+  if (state.syncTimer !== null) return showProgress ? syncCollection() : undefined;
   if (state.loadPromise) return state.loadPromise;
   const password = state.password;
   const vaultId = state.vaultId;
@@ -178,14 +197,20 @@ async function refreshCollection({ showProgress = false } = {}) {
       const local = mergeRecords(readJSON(RECORDS_PREFIX + vaultId) || {}, state.records);
       const merged = mergeRecords(data.records, local);
       if (!recordsEqual(merged, state.records)) useRecords(merged);
+      if (state.syncTimer !== null && !showProgress) return;
       if (!data.exists || !recordsEqual(merged, data.records)) await syncCollection();
       else cloudStatus(connectedStatus());
     } catch {
-      if (state.password === password && state.vaultId === vaultId) cloudStatus('Saved here · cloud sync will retry');
+      if (state.password === password && state.vaultId === vaultId) cloudStatus('Saved here · press Sync now to retry');
     }
   })();
   state.loadPromise = task;
   try { await task; } finally { if (state.loadPromise === task) state.loadPromise = null; }
+}
+function refreshOnReturn() {
+  if (!state.password || state.connecting || !isCollectionActive() || !navigator.onLine) return;
+  if (state.vaultId) refreshCollection();
+  else connectCollection(state.password);
 }
 function openCloudDialog() {
   const switching = Boolean(state.password && state.vaultId);
@@ -393,9 +418,8 @@ function bindEvents() {
       $('#cloud-close').disabled = false;
     }
   });
-  window.addEventListener('online', () => { if (state.password) refreshCollection(); });
-  window.addEventListener('focus', () => { if (state.password) refreshCollection(); });
-  setInterval(() => { if (document.visibilityState === 'visible' && state.password) refreshCollection(); }, 15_000);
+  window.addEventListener('focus', refreshOnReturn);
+  document.addEventListener('visibilitychange', refreshOnReturn);
   $('#clear-filters').addEventListener('click', () => {
     state.filter = 'all'; state.series = 'all'; state.search = ''; state.rarity = 'all';
     $('#search').value = ''; $('#series').value = 'all'; $('#rarity').value = 'all';
@@ -455,7 +479,7 @@ async function start() {
     if (state.vaultId) {
       const records = readJSON(RECORDS_PREFIX + state.vaultId);
       if (records && typeof records === 'object') { state.records = records; state.owned = new Set(Object.entries(records).filter(([, record]) => record?.owned).map(([key]) => key)); }
-      if (!state.password) cloudStatus('Saved here · press Sync to reconnect');
+      cloudStatus(state.password ? 'Saved on this device' : 'Saved here · press Sync to reconnect');
     } else {
       const saved = readJSON(OWNED_KEY);
       if (Array.isArray(saved)) state.owned = new Set(saved.filter((key) => typeof key === 'string'));
@@ -467,8 +491,7 @@ async function start() {
     restorePrices();
     render();
     updateCloudControls();
-    if (state.password && state.vaultId) { cloudStatus('Reconnecting to Vercel…'); refreshCollection(); }
-    else if (state.password) connectCollection(state.password);
+    refreshOnReturn();
     if (Date.now() - new Date(state.fetchedAt).getTime() > 24 * 60 * 60 * 1000) refreshPrices();
   } catch {
     $('#result-count').textContent = 'Card list unavailable';
